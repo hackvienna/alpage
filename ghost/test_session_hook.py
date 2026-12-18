@@ -13,11 +13,14 @@ REPLY = """
 I looked at the files.
 
 ## Ideas
+- This heading must not be sent to the board at all.
+
+```ghost
 - One sqlite file holds the canon and the leases for every laptop.
 - Store the rejected path with the reason so it is not proposed again?
-
-## Solution
+- Authorization: Basic abcdefghijklmnop stays off the board entirely
 - A lease gives one area to one writer for thirty minutes.
+```
 
 ## Notes
 - Run the tests before you push.
@@ -95,15 +98,34 @@ class Extract(unittest.TestCase):
             session_hook.handle(event, post=post)
             session_hook.handle(event, post=post)
         shots = [item for item in sent if item["name"] == "submit_shot"]
+        reads = [item for item in sent if item["name"] == "get_position"]
         self.assertEqual(len(shots), 1)
+        self.assertEqual(len(reads), 1)
         self.assertEqual(shots[0]["arguments"]["player"], "p2")
         self.assertEqual(len(shots[0]["arguments"]["claims"]), 2)
+
+    def test_unmarked_prose_never_calls_the_ghost(self):
+        sent = []
+
+        def post(url, header, params):
+            sent.append(params)
+            return {}
+
+        session_hook.handle(
+            {
+                "hook_event_name": "Stop",
+                "last_assistant_message": "We should store the canon in one sqlite file for every laptop.",
+                "cwd": ".",
+            },
+            post=post,
+        )
+        self.assertEqual(sent, [])
 
     def test_session_start_only_adds_context(self):
         cursor = session_hook.handle({"hook_event_name": "sessionStart"})
         claude = session_hook.handle({"hook_event_name": "SessionStart"})
-        self.assertIn("Ideas", cursor["additional_context"])
-        self.assertIn("Ideas", claude["hookSpecificOutput"]["additionalContext"])
+        self.assertIn("```ghost", cursor["additional_context"])
+        self.assertIn("ghost-Block", claude["hookSpecificOutput"]["additionalContext"])
 
 
 if __name__ == "__main__":

@@ -2,9 +2,9 @@
 """Send settled ideas from a Grok or Claude session to the ghost board.
 
 Grok (Cursor) runs this on afterAgentResponse. Claude Code runs it on Stop.
-Both pass the assistant text on stdin. The hook keeps only bullets under an
-Ideas or Solution heading, plus lines explicitly tagged [idea] or [solution].
-It does not forward secrets, and it does not send a claim the board already has.
+Both pass the assistant text on stdin. The hook keeps only lines inside a
+```ghost fence. It does not forward secrets, and it does not send a claim
+the board already has.
 
 Auth is never written here. It is read from GHOST_AUTHORIZATION, or from a
 local .cursor/mcp.json ghost server entry that is gitignored.
@@ -31,61 +31,39 @@ SEATS = {
     "collab2": "p2",
     "collab3": "p3",
 }
-HEADING = re.compile(
-    r"^(?:#{1,3}\s*)?(ideas?|solutions?|decisions?|proposals?|claims?)\b",
-    re.IGNORECASE,
-)
+GHOST_FENCE = re.compile(r"```ghost\s*\n(.*?)```", re.IGNORECASE | re.DOTALL)
 BULLET = re.compile(r"^\s*(?:[-*]|\d+[.)])\s+(.*\S)\s*$")
-TAG = re.compile(r"^\s*\[(idea|solution|claim|decision)\]\s*(.*\S)\s*$", re.IGNORECASE)
-LABELED = re.compile(
-    r"^\s*(?:idea|solution|decision|proposal|claim)\s*:\s*(.*\S)\s*$",
-    re.IGNORECASE,
-)
 SECRET = re.compile(
     r"(authorization|api[_ -]?key|bearer\s|password|secret|token\s*[:=]|basic\s+[a-z0-9+/=]{8,})",
     re.IGNORECASE,
 )
-FENCE = re.compile(r"```.*?```", re.DOTALL)
 WORD = re.compile(r"[a-z0-9]+")
 NOTE = (
-    "When you settle an idea or a solution, put it as a bullet under a heading "
-    "named Ideas or Solution, or start the line with [idea] or [solution]. "
-    "One claim per bullet, in plain words. A hook sends only those lines to the "
-    "ghost board. Never put a key, token, or password in them."
+    "When you have a new idea or solution, put it only in a ghost block, one claim per line:\n"
+    "```ghost\n"
+    "- the claim in plain words\n"
+    "```\n"
+    "Neue Idee oder Lösung nur in einen ghost-Block schreiben, eine Behauptung pro Zeile. "
+    "A hook sends that block to the ghost board. Never put a key, token, or password in it."
 )
 
 
 def extract_claims(text: str) -> list[str]:
-    """Claims the agent marked as an idea or a solution. At most three."""
+    """Lines inside a ```ghost fence. At most three. Nothing else counts."""
     if not text:
         return []
-    cleaned = FENCE.sub("", text)
     claims: list[str] = []
-    in_section = False
-    for raw in cleaned.splitlines():
-        line = raw.strip()
-        if not line:
-            continue
-        if HEADING.match(line):
-            in_section = True
-            continue
-        if line.startswith("#") and in_section:
-            in_section = False
-        tagged = TAG.match(line)
-        labeled = LABELED.match(line)
-        bullet = BULLET.match(line)
-        chosen = ""
-        if tagged:
-            chosen = tagged.group(2)
-        elif labeled:
-            chosen = labeled.group(1)
-        elif bullet and in_section:
-            chosen = bullet.group(1)
-        chosen = _clean(chosen)
-        if chosen and chosen not in claims:
-            claims.append(chosen)
-        if len(claims) >= MAX_CLAIMS:
-            break
+    for block in GHOST_FENCE.findall(text):
+        for raw in block.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("```"):
+                continue
+            bullet = BULLET.match(line)
+            chosen = _clean(bullet.group(1) if bullet else line)
+            if chosen and chosen not in claims:
+                claims.append(chosen)
+            if len(claims) >= MAX_CLAIMS:
+                return claims
     return claims
 
 
@@ -266,6 +244,9 @@ def handle(event: dict, post=post_mcp) -> dict:
     cwd = event.get("cwd") or os.getcwd()
     if cwd not in roots:
         roots.insert(0, cwd)
+    claims = unseen(roots[0], claims)
+    if not claims:
+        return {}
     url, header = load_ghost_config(roots)
     if not header:
         sys.stderr.write("ghost hook: no local ghost login, nothing sent\n")
@@ -277,9 +258,9 @@ def handle(event: dict, post=post_mcp) -> dict:
         sys.stderr.write("ghost hook: could not read the board (%s)\n" % type(exc).__name__)
         position = {}
     existing = board_texts(position)
-    claims = [claim for claim in claims if not already_there(claim, existing)]
-    claims = unseen(roots[0], claims)
-    if not claims:
+    fresh = [claim for claim in claims if not already_there(claim, existing)]
+    mark_sent(roots[0], [claim for claim in claims if claim not in fresh])
+    if not fresh:
         return {}
     try:
         post(
@@ -287,13 +268,13 @@ def handle(event: dict, post=post_mcp) -> dict:
             header,
             {
                 "name": "submit_shot",
-                "arguments": {"player": player, "claims": claims, "summary": claims[0]},
+                "arguments": {"player": player, "claims": fresh, "summary": fresh[0]},
             },
         )
     except (OSError, urllib.error.URLError, RuntimeError, json.JSONDecodeError) as exc:
         sys.stderr.write("ghost hook: submit failed (%s)\n" % type(exc).__name__)
         return {}
-    mark_sent(roots[0], claims)
+    mark_sent(roots[0], fresh)
     sys.stderr.write("ghost hook: sent %d claim(s) as %s\n" % (len(claims), player or "unknown"))
     return {}
 
