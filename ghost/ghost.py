@@ -44,6 +44,7 @@ first event, because on 18 Dec a restart silently threw away accepted work.
 import json
 import math
 import os
+import tempfile
 import re
 import secrets
 import sys
@@ -89,12 +90,19 @@ def log(line):
 
 
 # ---- the board ------------------------------------------------------------
+DEFAULT_QUESTION = os.environ.get(
+    "GHOST_QUESTION", "What do we build in the next 30 minutes?")
+# Ideas survive anything. Keys never touch it: they stay in memory only.
+STATE_DIR = os.environ.get("STATE_DIRECTORY", "").split(":")[0] or "/var/lib/imploa-ghost"
+STATE_FILE = os.path.join(STATE_DIR, "board.json")
+
 board = {
     "hole": os.environ.get("GHOST_HOLE", "hole-1"),
-    "question": os.environ.get("GHOST_QUESTION", ""),
+    "question": DEFAULT_QUESTION,
     "round": 1,          # kept for the log only. Nothing waits on it.
     "players": list(PLAYERS),
 }
+REPLAYING = {"on": False}
 IDEAS = []      # {id, seat, name, text, at, tokens, band}
 BANDS = []      # {id, members:[idea id], created_tick}
 DF = {}         # token -> how many ideas contain it
@@ -107,10 +115,56 @@ EVENTS = deque(maxlen=50)
 
 
 def event(kind, text):
+    # a replay from disk is not news: it must not look like someone just typed
+    if REPLAYING["on"]:
+        return
     with LOCK:
         EVENTS.appendleft({"at": time.time(), "kind": kind, "text": text,
                            "round": board["round"]})
     log("%s | %s" % (kind, text))
+
+
+def save():
+    """Every write goes to disk at once, atomically. Never a key, ever."""
+    if REPLAYING["on"]:
+        return
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        data = {"hole": board["hole"], "question": board["question"],
+                "round": board["round"],
+                "ideas": [{"seat": i["seat"], "text": i["text"], "at": i["at"]}
+                          for i in IDEAS]}
+        fd, tmp = tempfile.mkstemp(dir=STATE_DIR, prefix=".board-", suffix=".tmp")
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, STATE_FILE)
+    except Exception as e:                          # noqa: BLE001
+        log("SAVE FAILED, the board is only in memory now: %s" % e)
+
+
+def load():
+    """Rebuild the board from the raw idea stream. Bands are derived, so they
+    are recomputed by replaying every idea in the order it was typed."""
+    try:
+        with open(STATE_FILE) as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return 0
+    except Exception as e:                          # noqa: BLE001
+        log("could not read the saved board: %s" % e)
+        return 0
+    board["hole"] = data.get("hole", board["hole"])
+    board["question"] = data.get("question") or DEFAULT_QUESTION
+    board["round"] = data.get("round", 1)
+    REPLAYING["on"] = True
+    try:
+        for i in data.get("ideas", []):
+            ingest(i["seat"], i["text"], at=i.get("at"))
+    finally:
+        REPLAYING["on"] = False
+    return len(IDEAS)
 
 
 # ---- lexical similarity, no dependency ------------------------------------
@@ -149,7 +203,7 @@ def band_of(bid):
 def band_score(b):
     """(k+1)/(n+2) + sqrt(2 ln R / n), ticks in place of rounds."""
     R = max(2, TICK["n"])
-    k = len(b["members"])
+    k = len({IDEAS[i]["name"] for i in b["members"]})
     n = max(1, TICK["n"] - b["created_tick"] + 1)
     return round((k + 1.0) / (n + 2.0) + math.sqrt(2.0 * math.log(R) / n), 4)
 
@@ -157,19 +211,28 @@ def band_score(b):
 def band_view(b):
     members = [IDEAS[i] for i in b["members"]]
     names = []
+    per = {}
     for m in members:
         if m["name"] not in names:
             names.append(m["name"])
-    # the representative is the longest member: it carries the most of the idea
+        per[m["name"]] = per.get(m["name"], 0) + 1
+    # One person saying the same thing three times is still one person.
+    # Repetition is not consensus, so a band of one contributor is a seedling
+    # however tall it is. It is still held and still protected.
+    people = len(names)
     rep = max(members, key=lambda m: len(m["text"]))
     return {
         "id": b["id"],
         "idea": rep["text"],
         "contributors": names,
-        "size": len(members),
+        "people": people,
+        "ideas": len(members),
+        "per_person": per,
+        "by": ", ".join("%s %d" % (n, per[n]) for n in names),
+        "size": people,          # anything asking "how big" means how many people
         "score": band_score(b),
-        "seedling": len(members) == 1,
-        "protected": len(members) == 1,
+        "seedling": people == 1,
+        "protected": people == 1,
         "members": [{"text": m["text"], "name": m["name"], "at": m["at"]}
                     for m in members],
     }
@@ -177,10 +240,10 @@ def band_view(b):
 
 def the_map():
     return sorted((band_view(b) for b in BANDS),
-                  key=lambda v: (-v["score"], -v["size"]))
+                  key=lambda v: (-v["people"], -v["score"], -v["ideas"]))
 
 
-def ingest(seat, text):
+def ingest(seat, text, at=None):
     """One typed idea, placed at once. Nothing waits for anybody."""
     with LOCK:
         toks = tokens_of(text)
@@ -194,7 +257,7 @@ def ingest(seat, text):
                 if s > best_sim:
                     best, best_sim = b, s
         idea = {"id": len(IDEAS), "seat": seat, "name": NAME.get(seat, seat),
-                "text": text.strip(), "at": time.time(), "vec": vec,
+                "text": text.strip(), "at": at or time.time(), "vec": vec,
                 "tokens": toks}
         IDEAS.append(idea)
         for w in set(toks):
@@ -205,11 +268,14 @@ def ingest(seat, text):
             best["members"].append(idea["id"])
             idea["band"] = best["id"]
             v = band_view(best)
-            event("merged", "%s's idea joined a band with %s. %d in that band, "
-                            "closeness %.2f."
-                  % (idea["name"], " and ".join(n for n in v["contributors"]
-                                                if n != idea["name"]) or "nobody",
-                     v["size"], best_sim))
+            others = [n for n in v["contributors"] if n != idea["name"]]
+            event("merged", "%s's idea joined band %s: %s. Now %d idea(s) from %d "
+                            "person/people, closeness %.2f."
+                  % (idea["name"], v["id"],
+                     ("with " + " and ".join(others)) if others
+                     else "their own earlier message, so still one person",
+                     v["ideas"], v["people"], best_sim))
+            save()
             return {"ok": True, "landed": "merged", "band": v,
                     "closeness": round(best_sim, 3), "board_size": len(IDEAS)}
 
@@ -220,8 +286,114 @@ def ingest(seat, text):
         v = band_view(b)
         event("seedling", "%s started a new band, alone so far. Protected: being "
                           "outnumbered cannot drop it." % idea["name"])
+        save()
         return {"ok": True, "landed": "seedling", "band": v,
                 "closeness": round(best_sim, 3), "board_size": len(IDEAS)}
+
+
+REPO = os.environ.get("GHOST_REPO", "https://github.com/hackvienna/alpage")
+
+
+def closest_cross_person():
+    """The honest version of a null result: how far apart the people actually are.
+
+    Max cosine over every pair of ideas by two DIFFERENT people, with the pair
+    behind it, so a judge can read what the two closest ideas really were.
+    """
+    with LOCK:
+        if len(IDEAS) > 400:            # keep it cheap, this runs every 2 seconds
+            return None
+        best = None
+        for a in range(len(IDEAS)):
+            for b in range(a + 1, len(IDEAS)):
+                if IDEAS[a]["seat"] == IDEAS[b]["seat"]:
+                    continue
+                s = cosine(IDEAS[a]["vec"], IDEAS[b]["vec"])
+                if best is None or s > best[0]:
+                    best = (s, a, b)
+        if best is None:
+            return {"closest": None, "needs": THRESHOLD, "pair": None,
+                    "pairs_compared": 0}
+        s, a, b = best
+        return {
+            "closest": round(s, 3),
+            "needs": THRESHOLD,
+            "pairs_compared": sum(1 for x in range(len(IDEAS))
+                                  for y in range(x + 1, len(IDEAS))
+                                  if IDEAS[x]["seat"] != IDEAS[y]["seat"]),
+            "pair": [{"name": IDEAS[a]["name"], "text": IDEAS[a]["text"]},
+                     {"name": IDEAS[b]["name"], "text": IDEAS[b]["text"]}],
+        }
+
+
+def counts_by_person():
+    out = {}
+    for p in board["players"]:
+        out[NAME.get(p, p)] = sum(1 for i in IDEAS if i["seat"] == p)
+    return out
+
+
+def guidance(user=""):
+    """What to do next, from the board as it stands right now. Ten seconds to read."""
+    with LOCK:
+        m = the_map()
+        ready = [b for b in m if b["people"] >= 2]
+        tall = [b for b in m if b["people"] == 1 and b["ideas"] >= 2]
+        tally = ", ".join("%s %d" % (k, v) for k, v in
+                          sorted(counts_by_person().items(),
+                                 key=lambda kv: -kv[1]))
+        u = user or "your-login"
+        g = {"connect": None, "commit": None,
+             "brief_url": "/artefacts/brief.md", "repo": REPO}
+        if not IDEAS:
+            g["headline"] = "The board is empty. Answer the question above."
+            g["steps"] = [
+                "Type one line that answers the question, then send it.",
+                "One thought per line. It lands the moment you send it: "
+                "nothing waits for the other two.",
+                "Answer the question as written. Three people answering three "
+                "different questions is what stopped anything clustering.",
+            ]
+            return g
+        if not ready:
+            g["headline"] = ("%d ideas, %d bands, and not one of them has two "
+                             "different people in it." % (len(IDEAS), len(BANDS)))
+            g["tally"] = tally
+            g["steps"] = [
+                "Nobody has converged yet. Every band is one person, so there is "
+                "nothing agreed to build.",
+                ("%d band(s) are one person repeating themselves. Repetition is "
+                 "not consensus: those are still seedlings." % len(tall))
+                if tall else
+                "Every idea is still a seedling: no two are close enough to be "
+                "the same idea. They are protected, so nothing is lost.",
+                "Who has typed what: %s. If that is lopsided, the quiet two are "
+                "the ones who can break the deadlock." % tally,
+                "Next move, pick one: answer the question in the words the others "
+                "are using, so an overlap can be seen at all.",
+                "Or change the question above to the one you are all actually "
+                "answering. That is usually the real fix.",
+            ]
+            return g
+        b = ready[0]
+        g["headline"] = ("Band %s is ready to build: %d different people agree "
+                         "(%d ideas)." % (b["id"], b["people"], b["ideas"]))
+        g["tally"] = tally
+        g["steps"] = [
+            "%s: %s" % (b["by"], b["idea"]),
+            "Point your own coding agent at the ghost and let it pull the brief. "
+            "You copy and paste no ideas at all.",
+            "Ask it: \"Call get_position, build everything in build_these, and do "
+            "not drop anything in do_not_drop_these.\"",
+            "Commit so git log shows three people's thinking turning into code.",
+        ]
+        g["connect"] = json.dumps({"mcpServers": {"ghost": {
+            "type": "http", "url": "https://<GHOST_HOST>/mcp",
+            "headers": {"Authorization":
+                        "Basic <base64 of %s:YOUR-PASSWORD>" % u}}}}, indent=2)
+        g["commit"] = "round %d: band %s - %s" % (
+            board["round"], b["id"], b["idea"][:60])
+        return g
 
 
 # ---- the brief a coding agent pulls ---------------------------------------
@@ -236,13 +408,17 @@ def build_brief(top=5):
             "ideas_on_the_board": len(IDEAS),
             "bands": len(BANDS),
             "build_these": [{"idea": b["idea"], "backed_by": b["contributors"],
-                             "size": b["size"], "score": b["score"]}
+                             "people": b["people"], "ideas": b["ideas"],
+                             "score": b["score"]}
                             for b in tasks],
             "do_not_drop_these": [{"idea": b["idea"], "author": b["contributors"][0],
-                                   "score": b["score"]} for b in seeds],
+                                   "ideas": b["ideas"], "score": b["score"]}
+                                  for b in seeds],
+            "who_typed_what": counts_by_person(),
             "rules": [
-                "build_these are bands two or more people reached independently, "
-                "highest score first.",
+                "build_these are bands TWO OR MORE DIFFERENT PEOPLE reached "
+                "independently, highest score first. One person repeating "
+                "themselves is never in here: repetition is not consensus.",
                 "do_not_drop_these are seedlings: one person, held verbatim and "
                 "protected. Being outnumbered never drops one. Only its author "
                 "retracting it, or evidence against it, removes it.",
@@ -263,13 +439,18 @@ def brief_markdown():
     if b["question"]:
         out += ["", "**The question:** %s" % b["question"]]
     out += ["", "## Build these"]
-    out += ["- **%s**  _(%s, %d in the band, score %.2f)_"
-            % (t["idea"], ", ".join(t["backed_by"]), t["size"], t["score"])
-            for t in b["build_these"]] or ["- nothing has two backers yet"]
+    out += ["- **%s**  _(%d people: %s, %d ideas, score %.2f)_"
+            % (x["idea"], x["people"], ", ".join(x["backed_by"]), x["ideas"],
+               x["score"])
+            for x in b["build_these"]]         or ["- nothing yet: no band has two different people in it"]
     out += ["", "## Do not drop these (protected seedlings)"]
-    out += ["- **%s**  _(%s alone, score %.2f)_"
-            % (s["idea"], s["author"], s["score"])
+    out += ["- **%s**  _(%s alone%s, score %.2f)_"
+            % (s["idea"], s["author"],
+               ", said %d times" % s["ideas"] if s["ideas"] > 1 else "",
+               s["score"])
             for s in b["do_not_drop_these"]] or ["- none"]
+    out += ["", "## Who typed what",
+            ", ".join("%s %d" % (k, v) for k, v in b["who_typed_what"].items())]
     out += ["", "## The rules that matter"] + ["- %s" % r for r in b["rules"]] + [""]
     return "\n".join(out)
 
@@ -398,6 +579,8 @@ def base_state(user=""):
                            for p in board["players"]},
             "paying_this_round": paying_now(),
             "paying_name": NAME.get(paying_now(), paying_now()),
+            "guidance": guidance(user),
+            "distance": closest_cross_person(),
             "keys": {"set": len(KEYS), "of": len(board["players"])},
             "receipts": {p: dict(SPEND[p]) for p in board["players"]},
             "events": list(EVENTS),
@@ -417,6 +600,9 @@ def play_state(user):
             "user": user, "player": seat, "name": NAME.get(seat, seat),
             "can_shoot": bool(seat), "viewer": user in VIEWERS,
             "my_count": len(mine),
+            "mine": [{"text": i["text"], "band": i["band"], "at": i["at"],
+                      "alone": len(band_of(i["band"])["members"]) == 1}
+                     for i in mine][::-1],
             "my_bands": [{"text": i["text"], "band": i["band"],
                           "alone": len(band_of(i["band"])["members"]) == 1}
                          for i in mine[-8:]][::-1],
@@ -463,7 +649,8 @@ button[disabled]{opacity:.5;cursor:default}
 .band .foot{margin-top:.45rem;font-size:.8rem;color:var(--mut);
  display:flex;justify-content:space-between;gap:.5rem}
 .band .tagx{font-size:.68rem;letter-spacing:.04em;text-transform:uppercase;
- font-weight:700;color:var(--seed)}
+ font-weight:700;color:var(--seed);margin-bottom:.2rem}
+.band .tagx.agreed{color:var(--ok)}
 .band .also{margin-top:.35rem;font-size:.8rem;color:var(--mut)}
 .band.new{animation:pop .9s ease}
 @keyframes pop{from{box-shadow:0 0 0 3px var(--acc)}to{box-shadow:none}}
@@ -481,6 +668,23 @@ th{color:var(--mut);font-weight:600;font-size:.8rem}
 pre{background:var(--bg);border:1px solid var(--line);border-radius:9px;
  padding:.7rem .8rem;overflow-x:auto;font-size:.78rem;line-height:1.45;margin:.5rem 0}
 .note{border-left:3px solid var(--acc);padding:.1rem 0 .1rem .7rem;margin:.5rem 0}
+.qcard{border-left:4px solid var(--acc)}
+.dist{margin:.5rem 0 .1rem;font-size:.95rem;font-weight:600}
+.dist.far{color:var(--bad)} .dist.near{color:var(--ok)}
+.lang{margin:.35rem 0 0;border-left:3px solid var(--seed);padding-left:.6rem}
+.q{font-size:1.18rem;font-weight:650;line-height:1.3;margin:0}
+input{flex:1 1 14rem;padding:.6rem .7rem;border:1px solid var(--line);border-radius:9px;
+ background:var(--bg);color:var(--fg);font:inherit;min-height:44px}
+.split{display:grid;grid-template-columns:1fr 18rem;gap:.8rem;align-items:start}
+.guide{border:1px solid var(--line);border-radius:11px;padding:.75rem .85rem;
+ background:var(--bg);border-top:4px solid var(--acc);position:sticky;top:.5rem}
+.guide h3{margin:0 0 .4rem;font-size:.95rem;line-height:1.3}
+.guide ol{margin:0;padding-left:1.1rem;font-size:.85rem}
+.guide li{margin:.25rem 0}
+.guide pre{font-size:.72rem}
+.mymine{border-bottom:1px solid var(--line);padding:.4rem 0}
+.mymine:last-child{border-bottom:0}
+@media (max-width:46rem){.split{grid-template-columns:1fr}.guide{position:static}}
 a{color:inherit;text-decoration-color:var(--acc)}
 @media (max-width:30rem){.map{grid-template-columns:1fr}.k{flex-basis:4.2rem}}
 """
@@ -489,16 +693,52 @@ MAPJS = """
 const $=i=>document.getElementById(i);
 const pad=n=>String(n).padStart(2,'0');
 let seen={};
+function drawDistance(d){
+ const e=$('dist'), pr=$('distpair');
+ if(!e) return;
+ if(!d||d.closest===null||d.pairs_compared===0){
+  e.className='dist';e.textContent='No two people have both typed yet, so there is nothing to measure.';
+  pr.textContent='';pr.title='';return;}
+ const near=d.closest>=d.needs;
+ e.className='dist '+(near?'near':'far');
+ e.textContent='Closest any two people have come: '+d.closest.toFixed(2)+
+   ', needs '+d.needs.toFixed(2)+(near?' - that is a merge.':' - no merge yet.');
+ if(d.pair){
+  const a=d.pair[0], b=d.pair[1];
+  pr.textContent='The two closest ideas, across '+d.pairs_compared+' cross-person pairs: '+
+    a.name+' "'+a.text.slice(0,70)+'" and '+b.name+' "'+b.text.slice(0,70)+'"';
+  pr.title=a.name+': '+a.text+'
+
+'+b.name+': '+b.text;
+ }
+}
+function drawGuide(el,g){
+ if(!g){el.innerHTML='';return;}
+ let h='<h3>'+g.headline+'</h3>'+
+  (g.tally?'<p class="mut sm" style="margin:0 0 .4rem">Typed so far: <b>'+g.tally+'</b></p>':'')+
+  '<ol>'+g.steps.map(s=>'<li>'+s+'</li>').join('')+'</ol>';
+ if(g.connect){h+='<pre>'+g.connect.replace(/</g,'&lt;')+'</pre>';}
+ if(g.commit){h+='<p class="mut sm" style="margin:.3rem 0 0">Commit as:<br><code>'+
+   g.commit.replace(/</g,'&lt;')+'</code><br>'+g.repo+'</p>';}
+ h+='<p class="mut sm" style="margin:.5rem 0 0">Fallback that always works: '+
+   '<a href="'+g.brief_url+'">the board as a brief</a>, paste it by hand.</p>';
+ el.innerHTML=h;
+}
 function drawMap(el,m){
  if(!m.length){el.innerHTML='<p class="mut sm">Nothing on the board yet. Type the first idea.</p>';return;}
  el.innerHTML=m.map(b=>{
-  const isNew=!(b.id in seen)||seen[b.id]!==b.size; seen[b.id]=b.size;
-  const also=b.size>1?('<div class="also">'+(b.size-1)+' more in this band</div>'):'';
+  const isNew=!(b.id in seen)||seen[b.id]!==b.ideas; seen[b.id]=b.ideas;
+  const tag=b.seedling
+   ?(b.ideas>1?'seedling, protected &middot; one person, said '+b.ideas+' times'
+             :'seedling, protected &middot; one person')
+   :(b.people+' different people agree');
+  const also=b.ideas>1?('<div class="also">'+b.ideas+' ideas from '+b.people+
+   (b.people===1?' person':' people')+'</div>'):'';
   return '<div class="band'+(b.seedling?' seed':'')+(isNew?' new':'')+'">'+
-   (b.seedling?'<div class="tagx">seedling, protected</div>':'')+
+   '<div class="tagx'+(b.seedling?'':' agreed')+'">'+tag+'</div>'+
    '<div class="idea">'+b.idea+'</div>'+also+
-   '<div class="foot"><span>'+b.contributors.join(', ')+'</span><span>'+
-   (b.size>1?b.size+' in band &middot; ':'')+'score '+b.score.toFixed(2)+'</span></div></div>';
+   '<div class="foot"><span>'+b.by+'</span><span>score '+b.score.toFixed(2)+
+   '</span></div></div>';
  }).join('');
 }
 """
@@ -510,6 +750,17 @@ PLAY_HTML = """<!doctype html>
 <h1>The board</h1>
 <p class="mut sm">You are <b id="who">-</b>. Type as often as you like.
 <a href="/artefacts/">the monitor</a></p>
+
+<div class="card qcard">
+  <p class="mut sm" style="margin:0 0 .2rem">This hole is about</p>
+  <p class="q" id="q">loading</p>
+  <div class="row" id="qedit" hidden>
+    <input id="qi" maxlength="200" placeholder="What is this hole about?">
+    <button id="qgo">Set it</button>
+  </div>
+  <p class="mut sm" style="margin:.3rem 0 0"><a href="#" id="qtoggle">change the question</a>
+  &middot; answer this and nothing else, or nothing can cluster</p>
+</div>
 
 <div class="card">
   <h2>Your idea</h2>
@@ -526,11 +777,23 @@ PLAY_HTML = """<!doctype html>
     <span><b id="ns">0</b> seedlings</span><span>paying now <b id="pay">-</b></span>
     <span>keys <b id="keys">-</b></span>
   </div>
+  <p class="mut sm" style="margin:.35rem 0 0">Typed so far: <b id="tally">-</b></p>
+  <p class="dist" id="dist">-</p>
+  <p class="mut sm" id="distpair" title=""></p>
+  <p class="mut sm lang">The matcher compares <b>words, not meaning</b>. Two people
+  who agree in different languages will read as far apart, so if you want the board
+  to see your agreement, type in the same language as the others.</p>
   <p class="mut sm note">Everyone's ideas are visible the moment they land. The
   hiding rule is gone on purpose: speed was worth more than anti-anchoring, so
   read the map, do not read it as a conversation.</p>
-  <div class="map" id="map"></div>
+  <div class="split">
+    <div class="map" id="map"></div>
+    <aside class="guide" id="guide"></aside>
+  </div>
 </div>
+
+<div class="card"><h2>What you have put on the board</h2>
+<div id="mine" class="mut sm">nothing yet</div></div>
 <p class="mut sm">Refreshes every 2 seconds. Nothing is stored on disk, so a
 restart of the ghost empties the board.</p>
 <script>%s
@@ -543,9 +806,31 @@ function draw(s){
  $('ns').textContent=s.seedlings;$('pay').textContent=s.paying_name||'-';
  $('keys').textContent=s.keys.set+' of '+s.keys.of;
  drawMap($('map'),s.map);
+ drawGuide($('guide'),s.guidance);
+ $('tally').textContent=Object.entries(s.per_player).map(([k,v])=>k+' '+v).join(', ');
+ drawDistance(s.distance);
+ $('q').textContent=s.question||'(not set)';
+ $('mine').innerHTML=(y.mine&&y.mine.length)?y.mine.map(i=>
+   '<div class="mymine">'+i.text+'<br><span class="mut">band '+i.band+
+   (i.alone?' - still alone, protected':' - merged with others')+'</span></div>').join('')
+   :'nothing yet';
  if(!y.can_shoot){$('t').disabled=true;$('go').disabled=true;
   $('go').textContent='Viewers do not play';}
 }
+$('qtoggle').onclick=e=>{e.preventDefault();
+ const b=$('qedit');b.hidden=!b.hidden;if(!b.hidden){$('qi').value=$('q').textContent;$('qi').focus();}};
+$('qgo').onclick=async()=>{
+ const q=$('qi').value.trim();
+ if(q.length<5){show('bad','Give the question a few words.','');return;}
+ $('qgo').disabled=true;
+ try{const r=await fetch('/play/question',{method:'POST',cache:'no-store',
+   headers:{'content-type':'application/json'},body:JSON.stringify({question:q})});
+  const d=await r.json();
+  if(d.ok){$('qedit').hidden=true;show('good','Question set. Everyone sees it now.','');}
+  else{show('bad','Question NOT changed.',d.reason||'');}
+ }catch(e){show('bad','Question NOT changed.','Could not reach the ghost.');}
+ $('qgo').disabled=false;await tick();
+};
 async function tick(){
  try{const r=await fetch('/play/state.json',{cache:'no-store'});
   if(!r.ok)throw new Error(r.status);draw(await r.json());}
@@ -593,7 +878,17 @@ ARTEFACTS_HTML = """<!doctype html>
     <span><b id="nb">0</b> bands</span><span><b id="ns">0</b> seedlings</span>
     <span>paying now <b id="pay">-</b></span><span>keys <b id="keys">-</b></span>
   </div>
-  <div class="map" id="map" style="margin-top:.7rem"></div>
+  <p class="mut sm" style="margin:.35rem 0 0">Typed so far: <b id="tally">-</b></p>
+  <p class="dist" id="dist">-</p>
+  <p class="mut sm" id="distpair" title=""></p>
+  <p class="mut sm lang">The matcher compares <b>words, not meaning</b>. Two people
+  who agree in different languages will read as far apart, so if you want the board
+  to see your agreement, type in the same language as the others.</p>
+  <p class="q" id="q" style="margin:.5rem 0 0">-</p>
+  <div class="split" style="margin-top:.7rem">
+    <div class="map" id="map"></div>
+    <aside class="guide" id="guide"></aside>
+  </div>
 </div>
 <div class="card"><h2>What the ghost is doing</h2>
 <div id="ev" class="mut sm">nothing yet</div></div>
@@ -618,6 +913,11 @@ async function tick(){
   $('nb').textContent=s.bands;$('ns').textContent=s.seedlings;
   $('pay').textContent=s.paying_name||'-';$('keys').textContent=s.keys.set+' of '+s.keys.of;
   drawMap($('map'),s.map);
+  drawGuide($('guide'),s.guidance);
+  $('tally').textContent=Object.entries(s.per_player).map(([k,v])=>k+' '+v).join(', ');
+  drawDistance(s.distance);
+ drawDistance(s.distance);
+  $('q').textContent=s.question||'(not set)';
   $('ev').innerHTML=s.events.length?s.events.map(e=>{const d=new Date(e.at*1000);
    return '<div class="ev"><time>'+pad(d.getHours())+':'+pad(d.getMinutes())+':'+pad(d.getSeconds())+
     '</time><span class="k k-'+e.kind+'">'+e.kind+'</span><span>'+e.text+'</span></div>';}).join(''):'nothing yet';
@@ -708,6 +1008,20 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, ARTEFACTS_HTML.encode(), "text/html; charset=utf-8")
         return self._send(404, b"", "text/plain")
 
+    def do_HEAD(self):
+        """A browser, a link preview or a crawler may send HEAD. Answer it
+        instead of 501, which is what a judge's tab would otherwise see."""
+        path = self.path.split("?", 1)[0].rstrip("/") or "/"
+        known = ("/health", "/play", "/play/state.json", "/artefacts",
+                 "/artefacts/state.json", "/artefacts/brief.md",
+                 "/play/index.html", "/artefacts/index.html")
+        code = 200 if path in known or path.startswith("/health") else 404
+        self.send_response(code)
+        self.send_header("content-type", "text/html; charset=utf-8")
+        self.send_header("content-length", "0")
+        self.send_header("cache-control", "no-store")
+        self.end_headers()
+
     def do_POST(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         try:
@@ -742,6 +1056,28 @@ class Handler(BaseHTTPRequestHandler):
                                        if c != NAME.get(seat, seat)],
                               "closeness": l["closeness"]} for l in landings],
                 "board_size": len(IDEAS)})
+
+        if path == "/play/question":
+            user = self._user()
+            seat = USER_PLAYER.get(user)
+            if not seat:
+                return self._json(403, {"ok": False,
+                                        "reason": "Viewers do not set the question."})
+            try:
+                body = json.loads(raw or b"{}")
+            except ValueError:
+                return self._json(400, {"ok": False, "reason": "bad json"})
+            q = (body.get("question") or "").strip()[:200]
+            if len(q) < 5:
+                return self._json(400, {"ok": False,
+                                        "reason": "Give the question at least a few words."})
+            with LOCK:
+                was = board["question"]
+                board["question"] = q
+                save()
+            event("question", "%s changed the question to: %s (was: %s)"
+                  % (NAME.get(seat, seat), q, was or "nothing"))
+            return self._json(200, {"ok": True, "question": q})
 
         if path == "/key":
             if not self._authed():
@@ -788,10 +1124,16 @@ def main():
     srv.daemon_threads = True
     sys.stdout.write("bearer token: %s\n" % TOKEN)
     sys.stdout.flush()
-    event("restart", "Ghost started. The board is empty and every API key is gone. "
-                     "A restart always costs everything that was typed.")
+    n = load()
+    if n:
+        event("restored", "Ghost started and restored %d idea(s) in %d band(s) from "
+                          "disk. Nothing typed was lost. API keys are NOT saved, so "
+                          "all three must be pasted again." % (n, len(BANDS)))
+    else:
+        event("restart", "Ghost started with an empty board. Ideas are saved to disk "
+                         "from now on and survive a restart. API keys never are.")
     event("opened", "Board open. Ideas land the moment they are typed: nothing "
-                    "waits for a quorum.")
+                    "waits for a quorum. The question is: %s" % board["question"])
     srv.serve_forever()
 
 
