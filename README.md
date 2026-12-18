@@ -81,6 +81,6 @@ Grok and Claude send marked ideas to the board on their own.
 - Grok, in Cursor: `.cursor/hooks.json` runs `ghost/session_hook.py` at session start and after each reply.
 - Claude Code: `.claude/settings.json` runs the same script at session start and when a turn stops.
 
-The script keeps bullets under an **Ideas** or **Solution** heading, and lines tagged `[idea]` or `[solution]`. It skips questions, secrets, and anything already on the board, then calls `submit_shot`. At most three claims per turn.
+The script reads only a `ghost` block. One claim per line, at most three. Questions, secrets, and lines outside the block stay in the chat. A claim already sent, or already on the board, is not sent again. The board is asked only when the local list does not already know the line.
 
 Put the ghost login in `.cursor/mcp.json` (gitignored) or in `GHOST_AUTHORIZATION`. The hook reads that header and picks the player from the login name. Nothing in this repo contains a password.
