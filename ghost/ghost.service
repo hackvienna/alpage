@@ -1,0 +1,30 @@
+[Unit]
+Description=Imploa better-ball ghost (MCP, loopback only, nothing persisted)
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/imploa/ghost.py
+Environment=GHOST_PORT=8787 GHOST_HOST=127.0.0.1 GHOST_PLAYERS=p1,p2,p3
+# the bearer token is printed on stdout at boot: send it nowhere, so it is in no log.
+StandardOutput=null
+StandardError=journal
+DynamicUser=yes
+MemoryMax=192M
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6
+TasksMax=64
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
