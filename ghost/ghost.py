@@ -21,8 +21,9 @@ no rounds any more:  score = (k+1)/(n+2) + sqrt(2*ln(R)/n)
   R = ideas on the board          one tick = one idea ingested
 
 Zero dependencies. Binds to 127.0.0.1 only. Caddy terminates TLS, does the
-basic_auth and reverse proxies here. Nothing is written to disk: the board, the
-player keys, the event log and the token live in memory and die with the process.
+basic_auth and reverse proxies here. Ideas are replayed from disk. Canon,
+lessons, leases, and reputation live in commons.db beside the board. Player
+keys, the event log, and the token stay in memory and die with the process.
 
   /health                GET, open.
   /mcp                   POST, bearer token OR basic_auth login. MCP over HTTP.
@@ -37,8 +38,9 @@ player keys, the event log and the token live in memory and die with the process
 
 The browser NEVER holds the bearer token.
 
-A RESTART EMPTIES THE BOARD. Every idea is lost. The monitor says so as its
-first event, because on 18 Dec a restart silently threw away accepted work.
+A restart replays the ideas and keeps accepted work, rejected paths, and
+leases. It does not keep API keys. On 18 Dec a restart threw accepted work
+away; that record now lives in commons.db.
 """
 
 import json
@@ -52,6 +54,8 @@ import threading
 import time
 from collections import deque
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import boardmem
 
 PORT = int(os.environ.get("GHOST_PORT", "8787"))
 HOST = os.environ.get("GHOST_HOST", "127.0.0.1")
@@ -95,6 +99,41 @@ DEFAULT_QUESTION = os.environ.get(
 # Ideas survive anything. Keys never touch it: they stay in memory only.
 STATE_DIR = os.environ.get("STATE_DIRECTORY", "").split(":")[0] or "/var/lib/imploa-ghost"
 STATE_FILE = os.path.join(STATE_DIR, "board.json")
+MEMORY = None
+LEASE_SECONDS = boardmem.LEASE_SECONDS
+
+
+def ensure_memory():
+    """Open commons.db once. None means this process cannot write the directory."""
+    global MEMORY
+    if MEMORY is not None:
+        return MEMORY
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        MEMORY = boardmem.Memory(os.path.join(STATE_DIR, "commons.db"))
+        return MEMORY
+    except OSError as e:
+        log("commons db unavailable: %s" % e)
+        return None
+
+
+def use_state(directory):
+    """Point the board at a directory and forget the in-memory map. Tests use this."""
+    global STATE_DIR, STATE_FILE, MEMORY
+    STATE_DIR = directory
+    STATE_FILE = os.path.join(directory, "board.json")
+    if MEMORY is not None:
+        try:
+            MEMORY.close()
+        except Exception:                           # noqa: BLE001
+            pass
+    MEMORY = None
+    IDEAS.clear()
+    BANDS.clear()
+    DF.clear()
+    TICK["n"] = 0
+    EVENTS.clear()
+    board["question"] = DEFAULT_QUESTION
 
 board = {
     "hole": os.environ.get("GHOST_HOLE", "hole-1"),
@@ -140,13 +179,42 @@ def save():
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, STATE_FILE)
+        mem = ensure_memory()
+        if mem:
+            mem.replace_ideas([{"seat": i["seat"], "text": i["text"], "at": i["at"]}
+                               for i in IDEAS])
+            mem.meta_set("hole", board["hole"])
+            mem.meta_set("question", board["question"])
+            mem.meta_set("round", str(board["round"]))
     except Exception as e:                          # noqa: BLE001
         log("SAVE FAILED, the board is only in memory now: %s" % e)
 
 
+def _replay(rows):
+    """Bands are derived, so they are recomputed in the order ideas were typed."""
+    REPLAYING["on"] = True
+    try:
+        for idea in rows:
+            ingest(idea["seat"], idea["text"], at=idea.get("at"))
+    finally:
+        REPLAYING["on"] = False
+
+
 def load():
-    """Rebuild the board from the raw idea stream. Bands are derived, so they
-    are recomputed by replaying every idea in the order it was typed."""
+    """Replay ideas from commons.db, or from board.json the first time."""
+    mem = ensure_memory()
+    if mem and mem.ideas():
+        hole = mem.meta_get("hole")
+        if hole:
+            board["hole"] = hole
+        question = mem.meta_get("question")
+        if question:
+            board["question"] = question
+        round_s = mem.meta_get("round")
+        if round_s.isdigit():
+            board["round"] = int(round_s)
+        _replay(mem.ideas())
+        return len(IDEAS)
     try:
         with open(STATE_FILE) as f:
             data = json.load(f)
@@ -158,12 +226,9 @@ def load():
     board["hole"] = data.get("hole", board["hole"])
     board["question"] = data.get("question") or DEFAULT_QUESTION
     board["round"] = data.get("round", 1)
-    REPLAYING["on"] = True
-    try:
-        for i in data.get("ideas", []):
-            ingest(i["seat"], i["text"], at=i.get("at"))
-    finally:
-        REPLAYING["on"] = False
+    _replay(data.get("ideas", []))
+    if IDEAS:
+        save()
     return len(IDEAS)
 
 
@@ -220,6 +285,10 @@ def band_view(b):
     # Repetition is not consensus, so a band of one contributor is a seedling
     # however tall it is. It is still held and still protected.
     people = len(names)
+    seats = []
+    for m in members:
+        if m["seat"] not in seats:
+            seats.append(m["seat"])
     rep = max(members, key=lambda m: len(m["text"]))
     return {
         "id": b["id"],
@@ -229,6 +298,8 @@ def band_view(b):
         "ideas": len(members),
         "per_person": per,
         "by": ", ".join("%s %d" % (n, per[n]) for n in names),
+        "seats": seats,
+        "rep_seat": rep["seat"],
         "size": people,          # anything asking "how big" means how many people
         "score": band_score(b),
         "seedling": people == 1,
@@ -238,14 +309,63 @@ def band_view(b):
     }
 
 
+def contributor_reputation(view):
+    """Beta mean of the people on this band. 0.5 when nobody has a record yet."""
+    mem = ensure_memory()
+    seats = view.get("seats") or []
+    if not mem or not seats:
+        return 0.5
+    return sum(mem.mean(seat) for seat in seats) / len(seats)
+
+
+def rank_key(view):
+    """More people first, then the band score, then who has been accepted before."""
+    return (-view["people"], -view["score"], -contributor_reputation(view), -view["ideas"])
+
+
 def the_map():
-    return sorted((band_view(b) for b in BANDS),
-                  key=lambda v: (-v["people"], -v["score"], -v["ideas"]))
+    return sorted((band_view(b) for b in BANDS), key=rank_key)
 
 
-def ingest(seat, text, at=None):
+def _lesson_block(text, reason):
+    """Same words as a rejected band stay off the board unless the reason is new."""
+    if REPLAYING["on"]:
+        return None
+    mem = ensure_memory()
+    if not mem:
+        return None
+    toks = tokens_of(text)
+    if not toks:
+        return None
+    vec = vector(toks)
+    reason_vec = vector(tokens_of(reason or "")) if (reason or "").strip() else None
+    for lesson in mem.lessons():
+        lesson_toks = tokens_of(lesson["text"])
+        if not lesson_toks or cosine(vec, vector(lesson_toks)) < THRESHOLD:
+            continue
+        old = tokens_of(lesson["reason"])
+        if reason_vec and old and cosine(reason_vec, vector(old)) < THRESHOLD:
+            continue
+        when = time.strftime("%Y-%m-%d", time.gmtime(lesson["at"]))
+        return {
+            "ok": False,
+            "landed": "tried_before",
+            "band": None,
+            "closeness": None,
+            "board_size": len(IDEAS),
+            "message": "Tried before by %s on %s, rejected because %s" % (
+                NAME.get(lesson["seat"], lesson["seat"]), when, lesson["reason"]),
+        }
+    return None
+
+
+def ingest(seat, text, at=None, reason=None):
     """One typed idea, placed at once. Nothing waits for anybody."""
     with LOCK:
+        blocked = _lesson_block(text, reason)
+        if blocked:
+            event("tried_before", blocked["message"])
+            return blocked
         toks = tokens_of(text)
         if not toks:
             toks = re.findall(r"[a-z0-9]+", (text or "").lower())
@@ -383,8 +503,9 @@ def guidance(user=""):
             "%s: %s" % (b["by"], b["idea"]),
             "Point your own coding agent at the ghost and let it pull the brief. "
             "You copy and paste no ideas at all.",
-            "Ask it: \"Call get_position, build everything in build_these, and do "
-            "not drop anything in do_not_drop_these.\"",
+            "Ask it: \"Call get_position. Honour already_binding, busy, and "
+            "tried_before. Then build build_these, and do not drop "
+            "do_not_drop_these.\"",
             "Commit so git log shows three people's thinking turning into code.",
         ]
         g["connect"] = json.dumps({"mcpServers": {"ghost": {
@@ -397,12 +518,33 @@ def guidance(user=""):
 
 
 # ---- the brief a coding agent pulls ---------------------------------------
-def build_brief(top=5):
+def _when(at):
+    return time.strftime("%Y-%m-%d", time.gmtime(at))
+
+
+def build_brief(top=5, now=None):
     with LOCK:
+        now = time.time() if now is None else now
         m = the_map()
         tasks = [b for b in m if not b["seedling"]][:top]
         seeds = [b for b in m if b["seedling"]]
+        mem = ensure_memory()
+        binding, busy, tried = [], [], []
+        if mem:
+            binding = [{"text": row["text"],
+                        "decided_by": NAME.get(row["decided_by"], row["decided_by"]),
+                        "at": _when(row["at"])} for row in mem.canon()]
+            busy = [{"area": row["area"], "seat": row["seat"],
+                     "held_by": NAME.get(row["seat"], row["seat"]),
+                     "until": row["expires_at"]} for row in mem.live_leases(now)]
+            tried = [{"text": row["text"],
+                      "by": NAME.get(row["seat"], row["seat"]),
+                      "at": _when(row["at"]), "reason": row["reason"]}
+                     for row in mem.lessons()]
         return {
+            "already_binding": binding,
+            "busy": busy,
+            "tried_before": tried,
             "hole": board["hole"],
             "question": board["question"],
             "ideas_on_the_board": len(IDEAS),
@@ -416,15 +558,21 @@ def build_brief(top=5):
                                   for b in seeds],
             "who_typed_what": counts_by_person(),
             "rules": [
+                "Read already_binding, busy, and tried_before before building. "
+                "They are the settled picture.",
+                "already_binding was accepted from a band of two or more people. "
+                "It still holds after the question changes.",
+                "busy is one writer per area for 30 minutes. Take a free area.",
+                "tried_before was rejected with a reason. Do not file those words "
+                "again unless you have a new reason.",
                 "build_these are bands TWO OR MORE DIFFERENT PEOPLE reached "
                 "independently, highest score first. One person repeating "
                 "themselves is never in here: repetition is not consensus.",
                 "do_not_drop_these are seedlings: one person, held verbatim and "
-                "protected. Being outnumbered never drops one. Only its author "
-                "retracting it, or evidence against it, removes it.",
-                "score = (k+1)/(n+2) + sqrt(2*ln(R)/n), k ideas backing it, n ticks "
-                "visible, R ideas on the board. The second term keeps a new band "
-                "surfacing, so recency is not punished.",
+                "protected. Being outnumbered never drops one. A seedling is not "
+                "accepted or rejected.",
+                "score = (k+1)/(n+2) + sqrt(2*ln(R)/n). When two bands tie, the "
+                "one whose people have more accepted work ranks first.",
                 "Closeness is lexical TF-IDF cosine, not meaning. Two ideas that "
                 "agree in different words will sit in different bands.",
             ],
@@ -438,6 +586,16 @@ def brief_markdown():
                                                b["bands"])]
     if b["question"]:
         out += ["", "**The question:** %s" % b["question"]]
+    out += ["", "## Already binding"]
+    out += ["- **%s**  _(accepted by %s on %s)_" % (x["text"], x["decided_by"], x["at"])
+            for x in b["already_binding"]] or ["- nothing accepted yet"]
+    out += ["", "## Busy areas"]
+    out += ["- **%s** held by %s" % (x["area"], x["held_by"])
+            for x in b["busy"]] or ["- none"]
+    out += ["", "## Tried before"]
+    out += ["- **%s**  _(%s on %s, rejected because %s)_"
+            % (x["text"], x["by"], x["at"], x["reason"])
+            for x in b["tried_before"]] or ["- none"]
     out += ["", "## Build these"]
     out += ["- **%s**  _(%d people: %s, %d ideas, score %.2f)_"
             % (x["idea"], x["people"], ", ".join(x["backed_by"]), x["ideas"],
@@ -473,6 +631,9 @@ TOOLS = [
                 "claims": {"type": "array", "items": {"type": "string"},
                            "description": "Separable ideas, one per line"},
                 "confidence": {"type": "number", "description": "0 to 1"},
+                "reason": {"type": "string",
+                           "description": "Required only to retry words that were "
+                                          "rejected before. Must be a new reason."},
             },
             "required": ["summary"],
         },
@@ -488,7 +649,120 @@ TOOLS = [
             "required": [],
         },
     },
+    {
+        "name": "decide",
+        "description": ("Accept or reject a band that already has two different "
+                        "people. Accepted work stays binding after the question "
+                        "changes. Rejecting needs a reason and becomes a lesson. "
+                        "A seedling cannot be decided."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "player": {"type": "string"},
+                "band": {"type": "string", "description": "Band id from the map, e.g. b1"},
+                "status": {"type": "string", "enum": ["accepted", "rejected"]},
+                "reason": {"type": "string"},
+            },
+            "required": ["band", "status"],
+        },
+    },
+    {
+        "name": "claim_area",
+        "description": ("Take the one live lease on an area, such as a directory, "
+                        "for 30 minutes. Fails if another player holds it."),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "player": {"type": "string"},
+                "area": {"type": "string"},
+            },
+            "required": ["area"],
+        },
+    },
+    {
+        "name": "renew_area",
+        "description": "Heartbeat. Extends your lease on an area by 30 minutes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "player": {"type": "string"},
+                "area": {"type": "string"},
+            },
+            "required": ["area"],
+        },
+    },
+    {
+        "name": "release_area",
+        "description": "Give an area back early.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "player": {"type": "string"},
+                "area": {"type": "string"},
+            },
+            "required": ["area"],
+        },
+    },
 ]
+
+
+def decide_band(seat, band_id, status, reason=""):
+    """Canon only for a band two different people already share."""
+    with LOCK:
+        if seat not in board["players"]:
+            return {"ok": False, "reason": "unknown player %s" % seat}
+        band = band_of(band_id)
+        if not band:
+            return {"ok": False, "reason": "unknown band"}
+        view = band_view(band)
+        if view["people"] < 2:
+            return {
+                "ok": False,
+                "reason": "seedling_protected",
+                "message": "A lone idea stays protected. It is not accepted or rejected.",
+            }
+        if status not in ("accepted", "rejected"):
+            return {"ok": False, "reason": "status must be accepted or rejected"}
+        if status == "rejected" and not (reason or "").strip():
+            return {"ok": False, "reason": "reason_required",
+                    "message": "Rejecting needs a reason."}
+        mem = ensure_memory()
+        if not mem:
+            return {"ok": False, "reason": "store_unavailable"}
+        now = time.time()
+        if status == "accepted":
+            mem.add_canon(view["idea"], seat, now)
+            # The lesson names the person who offered the idea.
+            event("accepted", "%s accepted band %s." % (who(seat), view["id"]))
+        else:
+            mem.add_lesson(view["idea"], reason.strip(), view["rep_seat"], now)
+            event("rejected", "%s rejected band %s because %s" % (
+                who(seat), view["id"], reason.strip()))
+        for member in view["seats"]:
+            mem.bump(member, status == "accepted")
+        return {"ok": True, "status": status, "band": view["id"], "text": view["idea"]}
+
+
+def claim_area(seat, area, now=None):
+    if seat not in board["players"]:
+        return {"ok": False, "reason": "unknown player %s" % seat}
+    mem = ensure_memory()
+    if not mem:
+        return {"ok": False, "reason": "store_unavailable"}
+    result = mem.claim(seat, area, time.time() if now is None else now, LEASE_SECONDS)
+    if not result["ok"] and result.get("held_by"):
+        result["message"] = "Area %s is held by %s." % (
+            result["area"], NAME.get(result["held_by"], result["held_by"]))
+    return result
+
+
+def release_area(seat, area, now=None):
+    if seat not in board["players"]:
+        return {"ok": False, "reason": "unknown player %s" % seat}
+    mem = ensure_memory()
+    if not mem:
+        return {"ok": False, "reason": "store_unavailable"}
+    return mem.release(seat, area, time.time() if now is None else now)
 
 
 def call_tool(name, args, seat=None, viewer=False):
@@ -504,17 +778,40 @@ def call_tool(name, args, seat=None, viewer=False):
             texts = to_lines(args.get("summary"))
         if not texts:
             return {"ok": False, "reason": "nothing to put on the board"}
-        landings = [ingest(player, t) for t in texts]
-        return {"ok": True, "placed": len(landings),
-                "landings": [{"landed": l["landed"], "band": l["band"]["id"],
-                              "with": l["band"]["contributors"],
-                              "closeness": l["closeness"]} for l in landings],
+        reason = args.get("reason") or ""
+        landings = [ingest(player, t, reason=reason) for t in texts]
+        return {"ok": True, "placed": sum(1 for l in landings if l.get("ok")),
+                "landings": [{"landed": l["landed"],
+                              "band": None if not l.get("band") else l["band"]["id"],
+                              "with": [] if not l.get("band") else l["band"]["contributors"],
+                              "closeness": l.get("closeness"),
+                              "message": l.get("message")} for l in landings],
                 "board_size": len(IDEAS), "brief": build_brief()}
     if name == "get_position":
         with LOCK:
+            brief = build_brief()
             return {"hole": board["hole"], "question": board["question"],
                     "ideas_on_the_board": len(IDEAS), "bands": len(BANDS),
-                    "brief": build_brief(), "map": the_map()}
+                    "already_binding": brief["already_binding"],
+                    "busy": brief["busy"],
+                    "tried_before": brief["tried_before"],
+                    "brief": brief, "map": the_map()}
+    if name == "decide":
+        if viewer:
+            return {"ok": False, "reason": "This login reads the board but does not play."}
+        player = seat or args.get("player")
+        return decide_band(player, args.get("band") or "", args.get("status") or "",
+                           args.get("reason") or "")
+    if name in ("claim_area", "renew_area"):
+        if viewer:
+            return {"ok": False, "reason": "This login reads the board but does not play."}
+        player = seat or args.get("player")
+        return claim_area(player, args.get("area") or "")
+    if name == "release_area":
+        if viewer:
+            return {"ok": False, "reason": "This login reads the board but does not play."}
+        player = seat or args.get("player")
+        return release_area(player, args.get("area") or "")
     raise ValueError("unknown tool %s" % name)
 
 
@@ -544,7 +841,7 @@ def handle_rpc(msg, seat=None, viewer=False):
         return {"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": PROTOCOL,
             "capabilities": {"tools": {"listChanged": False}},
-            "serverInfo": {"name": "ghost", "version": "0.4.0"}}}
+            "serverInfo": {"name": "ghost", "version": "0.5.0"}}}
     if method == "tools/list":
         return {"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}}
     if method == "tools/call":
@@ -898,7 +1195,7 @@ your agent's brief. Paste this into your own Claude Code or Cursor MCP config,
 as <b id="me">you</b>, with the password you used to open this page.</p>
 <pre id="cfg"></pre>
 <p class="mut sm">Ask it first: <b>"Call get_position, build everything under
-build_these, and do not drop anything under do_not_drop_these."</b></p>
+already_binding, busy, and tried_before, then build build_these, and do not drop do_not_drop_these."</b></p>
 <p class="mut sm">If an agent will not connect, the hand path always works:
 <a href="/artefacts/brief.md">the board as a brief</a>.</p></div>
 <div class="card"><h2>Who typed what, and who pays</h2>

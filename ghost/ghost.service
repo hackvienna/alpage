@@ -1,10 +1,12 @@
 [Unit]
-Description=Imploa better-ball ghost (MCP, loopback only, nothing persisted)
+Description=Imploa better-ball ghost (MCP, loopback only, board and canon on disk)
 After=network.target
 
 [Service]
+# boardmem.py must sit in the same directory as ghost.py
 ExecStart=/usr/bin/python3 /opt/imploa/ghost.py
 Environment=GHOST_PORT=8787 GHOST_HOST=127.0.0.1 GHOST_PLAYERS=p1,p2,p3
+StateDirectory=imploa-ghost
 # the bearer token is printed on stdout at boot: send it nowhere, so it is in no log.
 StandardOutput=null
 StandardError=journal

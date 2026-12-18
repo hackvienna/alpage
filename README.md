@@ -65,3 +65,11 @@ four-player design to three.
 Running it needs a ghost host and one API key per player. The host and the keys
 are not in this repo and never will be. Keys are held in memory by the ghost,
 never written to disk, never logged, never put in a URL.
+
+Ideas, accepted work, rejected paths, and area leases are written under the
+ghost's state directory (`commons.db` next to `board.json`). A coding agent
+still calls `get_position`. The brief now leads with what is already binding,
+which areas are busy, and which paths were rejected and why, then the bands to
+build and the seedlings not to drop. `decide` accepts or rejects only a band
+two different people share. `claim_area` gives one area to one player for 30
+minutes. `boardmem.py` has to sit in the same directory as `ghost.py`.
