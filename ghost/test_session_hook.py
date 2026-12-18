@@ -36,6 +36,15 @@ class Extract(unittest.TestCase):
             ],
         )
 
+    def test_reads_the_live_position_shape(self):
+        claim = "Hook test: a marked idea from Pauls laptop reaches the ghost board intact."
+        position = {
+            "do_not_drop_these": [{"idea": claim}],
+            "brief": {"on_the_board": [{"text": claim}], "build_these": []},
+        }
+        self.assertIn(claim, session_hook.board_texts(position))
+        self.assertTrue(session_hook.already_there(claim, session_hook.board_texts(position)))
+
     def test_skips_a_claim_the_board_already_has(self):
         claim = "One sqlite file holds the canon and the leases for every laptop."
         self.assertTrue(

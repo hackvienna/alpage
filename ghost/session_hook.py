@@ -117,17 +117,25 @@ def already_there(claim: str, existing: list[str]) -> bool:
     return False
 
 
+def _texts_from(items) -> list[str]:
+    found = []
+    for item in items or []:
+        if isinstance(item, dict):
+            found.append(item.get("text") or item.get("idea") or "")
+        elif isinstance(item, str):
+            found.append(item)
+    return found
+
+
 def board_texts(position: dict) -> list[str]:
+    """Every idea the live ghost returns, whichever list it used."""
+    if not isinstance(position, dict):
+        return []
     found: list[str] = []
-    brief = position.get("brief") if isinstance(position.get("brief"), dict) else position
-    if not isinstance(brief, dict):
-        return found
-    for key in ("already_binding", "tried_before", "build_these", "do_not_drop_these"):
-        for item in brief.get(key) or []:
-            if isinstance(item, dict):
-                found.append(item.get("text") or item.get("idea") or "")
-            elif isinstance(item, str):
-                found.append(item)
+    brief = position.get("brief") if isinstance(position.get("brief"), dict) else {}
+    for source in (position, brief):
+        for key in ("already_binding", "tried_before", "build_these", "do_not_drop_these", "on_the_board"):
+            found.extend(_texts_from(source.get(key)))
     for band in position.get("map") or []:
         if isinstance(band, dict) and band.get("idea"):
             found.append(band["idea"])
