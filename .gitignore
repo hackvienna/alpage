@@ -1,0 +1,4 @@
+.ghost/
+.cursor/mcp.json
+__pycache__/
+*.pyc

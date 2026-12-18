@@ -73,3 +73,14 @@ which areas are busy, and which paths were rejected and why, then the bands to
 build and the seedlings not to drop. `decide` accepts or rejects only a band
 two different people share. `claim_area` gives one area to one player for 30
 minutes. `boardmem.py` has to sit in the same directory as `ghost.py`.
+
+## Session hooks
+
+Grok and Claude send marked ideas to the board on their own.
+
+- Grok, in Cursor: `.cursor/hooks.json` runs `ghost/session_hook.py` at session start and after each reply.
+- Claude Code: `.claude/settings.json` runs the same script at session start and when a turn stops.
+
+The script keeps bullets under an **Ideas** or **Solution** heading, and lines tagged `[idea]` or `[solution]`. It skips questions, secrets, and anything already on the board, then calls `submit_shot`. At most three claims per turn.
+
+Put the ghost login in `.cursor/mcp.json` (gitignored) or in `GHOST_AUTHORIZATION`. The hook reads that header and picks the player from the login name. Nothing in this repo contains a password.
